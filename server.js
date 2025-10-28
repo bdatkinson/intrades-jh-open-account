@@ -1,6 +1,7 @@
 const express = require('express');
 const path = require('path');
 const { createCustomer, createAccount } = require('./soapClient');
+const { sendAccountCreatedNotification, sendTestEmail, initializeTransporter } = require('./emailService');
 require('dotenv').config();
 
 const app = express();
@@ -82,6 +83,25 @@ app.post('/api/open-account', async (req, res) => {
       });
     }
 
+    // Send email notification
+    console.log('Step 3: Sending email notification...');
+    try {
+      const customerInfo = { firstName, lastName };
+      const accountInfo = {
+        customerId: customerResult.custId,
+        accountId: accountResult.acctId,
+        accountType: accountData.accountType,
+        branchCode: accountData.branchCode,
+        productCode: accountData.productCode
+      };
+      
+      await sendAccountCreatedNotification(customerInfo, accountInfo);
+      console.log('✅ Email notification sent successfully');
+    } catch (emailError) {
+      console.error('⚠️ Failed to send email notification:', emailError.message);
+      // Don't fail the entire request if email fails
+    }
+
     // Success response
     res.json({
       success: true,
@@ -112,11 +132,41 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Test email endpoint
+app.post('/api/test-email', async (req, res) => {
+  try {
+    const { email } = req.body;
+    const recipientEmail = email || 'benjamin.atkinson@gmail.com';
+    
+    console.log(`🧪 Sending test email to ${recipientEmail}...`);
+    const result = await sendTestEmail(recipientEmail);
+    
+    res.json({
+      success: true,
+      message: 'Test email sent successfully!',
+      recipient: recipientEmail,
+      messageId: result.messageId
+    });
+  } catch (error) {
+    console.error('❌ Test email failed:', error.message);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to send test email',
+      details: error.message
+    });
+  }
+});
+
 // Start server
 app.listen(PORT, () => {
   console.log(`\n🚀 Jack Henry Open Account App`);
   console.log(`📍 Server running on http://localhost:${PORT}`);
   console.log(`🌍 Environment: ${process.env.INST_ENV || 'Not configured'}`);
+  
+  // Initialize email service
+  console.log('📧 Initializing email service...');
+  initializeTransporter();
+  
   console.log(`\n✅ Ready to open accounts!\n`);
 });
 
