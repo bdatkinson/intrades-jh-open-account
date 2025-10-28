@@ -217,6 +217,9 @@
             </div>
 
             <button type="submit" id="submitBtn">Open Account</button>
+            <button type="button" id="testBtn" style="background: #28a745; color: white; border: none; padding: 12px 24px; border-radius: 8px; margin-left: 10px; cursor: pointer;">
+                🧪 Test Mode (Mock + Email)
+            </button>
             <div class="loader" id="loader">Processing your request...</div>
         </form>
 
@@ -283,6 +286,64 @@
             } finally {
                 // Re-enable form
                 submitBtn.disabled = false;
+                loader.classList.remove('active');
+            }
+        });
+
+        // Test Mode button functionality
+        document.getElementById('testBtn').addEventListener('click', async () => {
+            // Disable buttons and show loader
+            submitBtn.disabled = true;
+            document.getElementById('testBtn').disabled = true;
+            loader.classList.add('active');
+            messageDiv.style.display = 'none';
+
+            // Collect form data
+            const formData = {
+                firstName: document.getElementById('firstName').value,
+                lastName: document.getElementById('lastName').value,
+                taxId: document.getElementById('taxId').value,
+                address1: document.getElementById('address1').value,
+                city: document.getElementById('city').value,
+                state: document.getElementById('state').value,
+                zipCode: document.getElementById('zipCode').value
+            };
+
+            try {
+                const response = await fetch('/api/test-account-opening', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify(formData)
+                });
+
+                const data = await response.json();
+
+                // Show message
+                messageDiv.style.display = 'block';
+                
+                if (data.success) {
+                    messageDiv.className = 'success';
+                    messageDiv.innerHTML = `
+                        <strong>✓ Test Success!</strong><br>
+                        ${data.message}<br>
+                        Mock Customer ID: ${data.customerId}<br>
+                        Mock Account ID: ${data.accountId}<br>
+                        <em>📧 Email notification attempted (check your inbox)</em>
+                    `;
+                } else {
+                    messageDiv.className = 'error';
+                    messageDiv.innerHTML = `<strong>✗ Test Error:</strong> ${data.error || 'An unknown error occurred.'}`;
+                }
+            } catch (error) {
+                messageDiv.style.display = 'block';
+                messageDiv.className = 'error';
+                messageDiv.innerHTML = `<strong>✗ Test Error:</strong> ${error.message || 'Failed to connect to server.'}`;
+            } finally {
+                // Re-enable buttons
+                submitBtn.disabled = false;
+                document.getElementById('testBtn').disabled = false;
                 loader.classList.remove('active');
             }
         });

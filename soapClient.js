@@ -14,12 +14,89 @@ const config = {
   instEnv: process.env.INST_ENV || 'Ovation',
   consumerName: process.env.CONSUMER_NAME || 'TrialInTrades',
   consumerProd: process.env.CONSUMER_PROD || 'TrialInTrades',
+  
+  // OAuth 2.0 Configuration
+  oauthClientId: process.env.OAUTH_CLIENT_ID,
+  oauthClientSecret: process.env.OAUTH_CLIENT_SECRET,
+  oauthTokenUrl: process.env.OAUTH_TOKEN_URL || 'https://jxdmz.jackhenry.com/oauth/token',
+  
+  // Legacy credentials (fallback)
   username: process.env.JX_USER || 'svc-sg-xa6ba4btba1aa@eisdmz.com',
   password: process.env.JX_PASS || 'd?3B#2GsvW-4Y5y~!V1jc6-E+R9hk-A87Ku~t5!CD+f89J?eg-'
 };
 
+// Cache for OAuth access token
+let accessTokenCache = {
+  token: null,
+  expiresAt: 0
+};
+
 /**
- * Generate WS-Security UsernameToken for SOAP authentication
+ * Get OAuth 2.0 access token using client credentials flow
+ */
+async function getAccessToken() {
+  // Return cached token if still valid
+  if (accessTokenCache.token && Date.now() < accessTokenCache.expiresAt) {
+    console.log('Using cached OAuth token');
+    return accessTokenCache.token;
+  }
+
+  console.log('Requesting new OAuth access token...');
+  
+  if (!config.oauthClientId || !config.oauthClientSecret) {
+    throw new Error('OAuth credentials not configured. Please set OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET in .env file');
+  }
+
+  try {
+    const response = await axios.post(config.oauthTokenUrl, 
+      'grant_type=client_credentials', 
+      {
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Authorization': `Basic ${Buffer.from(`${config.oauthClientId}:${config.oauthClientSecret}`).toString('base64')}`
+        }
+      }
+    );
+
+    const { access_token, expires_in } = response.data;
+    
+    // Cache the token (subtract 30 seconds for safety buffer)
+    accessTokenCache.token = access_token;
+    accessTokenCache.expiresAt = Date.now() + ((expires_in - 30) * 1000);
+    
+    console.log('✅ OAuth token acquired successfully');
+    return access_token;
+  } catch (error) {
+    console.error('❌ OAuth token request failed:', error.response?.data || error.message);
+    throw new Error(`Failed to obtain OAuth access token: ${error.response?.data?.error_description || error.message}`);
+  }
+}
+
+/**
+ * Generate Authorization Bearer Token Header for OAuth authentication
+ */
+function generateOAuthSecurityHeader(accessToken) {
+  // Try OAuth Bearer token in Authorization header instead of WS-Security
+  return `
+    <wsse:Security xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">
+      <wsse:BinarySecurityToken ValueType="urn:ietf:params:oauth:token-type:access_token">${accessToken}</wsse:BinarySecurityToken>
+    </wsse:Security>
+  `.trim();
+}
+
+/**
+ * Alternative: Use HTTP Authorization header instead of SOAP security header
+ */
+function getOAuthHeaders(accessToken) {
+  return {
+    'Authorization': `Bearer ${accessToken}`,
+    'Content-Type': 'text/xml; charset=utf-8',
+    'SOAPAction': ''
+  };
+}
+
+/**
+ * Generate WS-Security UsernameToken for SOAP authentication (Legacy)
  */
 function generateSecurityHeader(username, password) {
   return `
@@ -33,7 +110,23 @@ function generateSecurityHeader(username, password) {
 }
 
 /**
- * Build SOAP envelope with authentication
+ * Build SOAP envelope with OAuth authentication
+ */
+async function buildOAuthSoapEnvelope(body) {
+  const accessToken = await getAccessToken();
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">
+  <soapenv:Header>
+    ${generateOAuthSecurityHeader(accessToken)}
+  </soapenv:Header>
+  <soapenv:Body>
+    ${body}
+  </soapenv:Body>
+</soapenv:Envelope>`;
+}
+
+/**
+ * Build SOAP envelope with legacy authentication (fallback)
  */
 function buildSoapEnvelope(body, username, password) {
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -112,12 +205,40 @@ function buildAcctAddRequest(custId, accountData) {
 }
 
 /**
- * Send SOAP request to jXchange API
+ * Send SOAP request to jXchange API with OAuth authentication
+ */
+async function sendOAuthSoapRequest(soapBody) {
+  try {
+    const envelope = await buildOAuthSoapEnvelope(soapBody);
+    
+    console.log('🔐 Sending SOAP request with OAuth authentication...');
+    const response = await axios.post(config.dmzUrl, envelope, {
+      headers: {
+        'Content-Type': 'text/xml; charset=utf-8',
+        'SOAPAction': ''
+      }
+    });
+
+    console.log('✅ SOAP request successful');
+    return response.data;
+  } catch (error) {
+    console.error('❌ OAuth SOAP Request Error:', error.message);
+    if (error.response) {
+      console.error('Response Status:', error.response.status);
+      console.error('Response Data:', error.response.data);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Send SOAP request to jXchange API with legacy authentication (fallback)
  */
 async function sendSoapRequest(soapBody) {
   try {
     const envelope = buildSoapEnvelope(soapBody, config.username, config.password);
     
+    console.log('🔐 Sending SOAP request with legacy authentication...');
     const response = await axios.post(config.dmzUrl, envelope, {
       headers: {
         'Content-Type': 'text/xml; charset=utf-8',
@@ -127,12 +248,35 @@ async function sendSoapRequest(soapBody) {
 
     return response.data;
   } catch (error) {
-    console.error('SOAP Request Error:', error.message);
+    console.error('❌ Legacy SOAP Request Error:', error.message);
     if (error.response) {
       console.error('Response Status:', error.response.status);
       console.error('Response Data:', error.response.data);
     }
     throw error;
+  }
+}
+
+/**
+ * Send SOAP request with automatic OAuth/Legacy fallback
+ */
+async function sendSoapRequestWithFallback(soapBody) {
+  // Try OAuth first if credentials are available
+  if (config.oauthClientId && config.oauthClientSecret) {
+    try {
+      console.log('🚀 Attempting OAuth authentication...');
+      return await sendOAuthSoapRequest(soapBody);
+    } catch (error) {
+      console.warn('⚠️ OAuth failed, trying legacy authentication...');
+      console.error('OAuth Error:', error.message);
+      
+      // If OAuth fails, try legacy authentication as fallback
+      return await sendSoapRequest(soapBody);
+    }
+  } else {
+    // No OAuth credentials configured, use legacy
+    console.log('🔄 Using legacy authentication (no OAuth credentials)');
+    return await sendSoapRequest(soapBody);
   }
 }
 
@@ -194,7 +338,7 @@ async function createCustomer(customerData) {
   try {
     console.log('Creating customer:', customerData);
     const soapBody = buildCustAddRequest(customerData);
-    const response = await sendSoapRequest(soapBody);
+    const response = await sendSoapRequestWithFallback(soapBody);
     const parsed = await parseSoapResponse(response);
     const custId = extractCustId(parsed);
     
@@ -213,7 +357,7 @@ async function createAccount(custId, accountData) {
   try {
     console.log('Creating account for customer:', custId);
     const soapBody = buildAcctAddRequest(custId, accountData);
-    const response = await sendSoapRequest(soapBody);
+    const response = await sendSoapRequestWithFallback(soapBody);
     const parsed = await parseSoapResponse(response);
     const acctId = extractAcctId(parsed);
     
